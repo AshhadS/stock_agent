@@ -108,16 +108,31 @@ def get_sp500_tickers():
         resp = requests.get(url, headers=headers, timeout=10)
         resp.raise_for_status()
 
+        # Extract page title for logging (avoid logging full HTML)
+        import re
+        m = re.search(r"<title>(.*?)</title>", resp.text, re.I | re.S)
+        page_title = m.group(1).strip() if m else "(no title)"
+
+        # Verify we have the HTML parser available before asking pandas to parse
+        try:
+            import lxml.etree  # type: ignore
+        except Exception:
+            logger.warning("Unable to parse HTML (lxml missing). URL: %s | Title: %s", url, page_title)
+            # fall back to default list below
+            raise
+
         table = pd.read_html(resp.text)[0]
 
         tickers = table["Symbol"].tolist()
         tickers = [ticker.replace(".", "-") for ticker in tickers]
 
-        logger.info("Fetched %d tickers from Wikipedia", len(tickers))
+        logger.info("Fetched tickers from %s | title: %s | count: %d", url, page_title, len(tickers))
         return tickers
 
     except Exception:
-        logger.warning("Failed to fetch S&P500 tickers from Wikipedia; using fallback list", exc_info=True)
+        # Keep logs concise: only URL and an explanation — avoid dumping HTML/content.
+        logger.warning("Failed to fetch or parse S&P500 page; using fallback list")
+        # Fallback list contains 15 tickers; that's why you see 15 by default.
         return [
             "AAPL", "MSFT", "NVDA", "GOOGL", "AMZN",
             "META", "JPM", "V", "MA", "PG",
