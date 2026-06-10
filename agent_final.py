@@ -96,32 +96,55 @@ def save_recommendations(scored_stocks):
 
 
 def get_sp500_tickers():
+    # Prepare metadata for logging in case of failure
+    url = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
+    page_title = None
+    status = None
+    txt_len = 0
+
+    # Use requests with a browser user-agent to avoid simple bot blocks (HTTP 403)
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+    }
+
     try:
         logger.info("Fetching S&P 500 tickers from Wikipedia")
-        url = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
 
-        # Use requests with a browser user-agent to avoid simple bot blocks (HTTP 403)
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
-        }
+        try:
+            resp = requests.get(url, headers=headers, timeout=10)
+        except requests.RequestException as e:
+            logger.exception("Request to %s failed", url)
+            raise
 
-        resp = requests.get(url, headers=headers, timeout=10)
-        resp.raise_for_status()
+        # Log status and short metadata only
+        status = getattr(resp, "status_code", None)
+        txt_len = len(resp.text) if resp.text is not None else 0
+
+        try:
+            resp.raise_for_status()
+        except requests.HTTPError as e:
+            # Avoid logging HTML content; log status code and reason
+            logger.warning("HTTP error fetching %s: status=%s, resp_len=%d", url, status, txt_len)
+            raise
 
         # Extract page title for logging (avoid logging full HTML)
         import re
         m = re.search(r"<title>(.*?)</title>", resp.text, re.I | re.S)
         page_title = m.group(1).strip() if m else "(no title)"
 
-        # Verify we have the HTML parser available before asking pandas to parse
+        # Verify parser availability before parsing
         try:
             import lxml.etree  # type: ignore
         except Exception:
-            logger.warning("Unable to parse HTML (lxml missing). URL: %s | Title: %s", url, page_title)
-            # fall back to default list below
+            logger.warning("Missing HTML parser 'lxml' required by pandas.read_html. URL: %s | title: %s", url, page_title)
             raise
 
-        table = pd.read_html(resp.text)[0]
+        try:
+            table = pd.read_html(resp.text)[0]
+        except Exception as e:
+            # Provide parse error details without dumping HTML
+            logger.exception("pandas.read_html failed for %s | title: %s | resp_len=%d: %s", url, page_title, txt_len, str(e))
+            raise
 
         tickers = table["Symbol"].tolist()
         tickers = [ticker.replace(".", "-") for ticker in tickers]
@@ -130,8 +153,14 @@ def get_sp500_tickers():
         return tickers
 
     except Exception:
-        # Keep logs concise: only URL and an explanation — avoid dumping HTML/content.
-        logger.warning("Failed to fetch or parse S&P500 page; using fallback list")
+        # Log the exception with contextual metadata (no HTML content)
+        logger.exception(
+            "Failed to fetch or parse S&P500 page; using fallback list | url=%s | title=%s | status=%s | resp_len=%s",
+            url,
+            page_title,
+            status,
+            txt_len,
+        )
         # Fallback list contains 15 tickers; that's why you see 15 by default.
         return [
             "AAPL", "MSFT", "NVDA", "GOOGL", "AMZN",
