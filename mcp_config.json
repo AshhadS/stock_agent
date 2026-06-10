@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "alpha-vantage": {
+      "command": "python",
+      "args": [
+        "alpha_vantage_mcp.py"
+      ],
+      "env": {
+        "ALPHA_VANTAGE_API_KEY": "Q50XP62HK7977NGM"
+      }
+    }
+  }
+}

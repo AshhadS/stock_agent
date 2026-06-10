@@ -19,6 +19,7 @@ if run:
             "universe": [],
             "market_data": {},
             "scored_stocks": {},
+            "mcp_enrichment": {},
             "final_report": ""
         })
 
@@ -74,6 +75,11 @@ if run:
                     st.write("Recent headlines")
                     for headline in headlines:
                         st.write(f"- {headline}")
+
+                alpha_vantage = raw.get("alpha_vantage")
+                if alpha_vantage:
+                    st.write("Alpha Vantage MCP enrichment")
+                    st.write(alpha_vantage)
 
     st.markdown("## Final Report")
     st.write(result.get("final_report", "(no report returned)"))

@@ -36,9 +36,11 @@ pip install -r requirements.txt
 
 ```env
 GROQ_API_KEY=your_groq_api_key_here
+ALPHA_VANTAGE_API_KEY=your_alpha_vantage_api_key_here
 ```
 
 The app can still run without `GROQ_API_KEY`, but the final report will use a local fallback summary instead of an LLM-generated report.
+The app can also run without `ALPHA_VANTAGE_API_KEY`, but Alpha Vantage MCP enrichment will be skipped.
 
 ## Run The App
 
@@ -60,9 +62,43 @@ You can also run the CLI version:
 python agent_final.py
 ```
 
+## Alpha Vantage MCP
+
+This project includes a local MCP server at `alpha_vantage_mcp.py`.
+
+It exposes these Alpha Vantage tools:
+
+- `company_overview`: company profile, valuation, profitability, dividends, and analyst metrics.
+- `income_statement`: annual and quarterly income statements.
+- `balance_sheet`: annual and quarterly balance sheets.
+- `cash_flow`: annual and quarterly cash flow statements.
+- `daily_prices`: daily adjusted historical prices.
+- `news_sentiment`: recent ticker-related news and sentiment.
+
+To validate your Alpha Vantage key without starting the MCP protocol:
+
+```powershell
+python alpha_vantage_mcp.py --smoke-test AAPL
+```
+
+To start the MCP server, an MCP client should launch it over stdio. Do not type into this process manually; the server expects JSON-RPC messages from a client, not terminal input.
+
+For MCP-capable clients, use `mcp_config.example.json` as the starting point. Copy its server entry into your client MCP configuration and replace `your_alpha_vantage_api_key_here` with your real Alpha Vantage API key.
+
+The agent calls this MCP server after the initial scoring step. By default, it enriches the top 3 ranked stocks with Alpha Vantage company overview and news sentiment data, then passes that context into the final report and Streamlit details view.
+
+You can change the number of enriched tickers with:
+
+```env
+ALPHA_VANTAGE_MCP_TOP_N=3
+```
+
+The core market-data and scoring layer still uses `yfinance`; Alpha Vantage MCP is currently used as an enrichment layer. A future improvement would be to replace parts of the `yfinance` data layer with Alpha Vantage MCP calls.
+
 ## How It Works
 
 The main agent code lives in `agent_final.py`. The Streamlit interface lives in `streamlit_app.py`.
+The Alpha Vantage MCP server lives in `alpha_vantage_mcp.py`.
 
 At a high level, the app runs this pipeline:
 
@@ -84,6 +120,7 @@ The core workflow uses LangGraph:
 universe_agent
     -> market_data_agent
     -> scoring_agent
+    -> alpha_vantage_mcp_agent
     -> explanation_agent
     -> END
 ```
@@ -97,6 +134,7 @@ The workflow passes a shared `StockAgentState` dictionary through each node:
 - `universe`: ticker symbols to analyze.
 - `market_data`: fetched company metrics and price history.
 - `scored_stocks`: top ranked results.
+- `mcp_enrichment`: Alpha Vantage MCP context for enriched top stocks.
 - `final_report`: final research explanation.
 
 ### `universe_agent`
@@ -148,11 +186,22 @@ Weights change based on the user request. For example, a momentum-focused reques
 
 The top 10 stocks are saved to `stock_recommendations.db`.
 
+### `alpha_vantage_mcp_agent`
+
+This node optionally enriches the top-ranked stocks using the local Alpha Vantage MCP server.
+
+It calls:
+
+- `company_overview`
+- `news_sentiment`
+
+The enrichment is attached to each matching stock under `alpha_vantage` and the raw MCP response is kept under `alpha_vantage_raw`. If the MCP package or `ALPHA_VANTAGE_API_KEY` is missing, the node logs the issue and the workflow continues without enrichment.
+
 ### `explanation_agent`
 
 This node creates the final research report.
 
-If `GROQ_API_KEY` is available, it sends the scored stocks and detected preferences to Groq through LangChain. If the key is missing or the LLM call fails, the app builds a simple local fallback report.
+If `GROQ_API_KEY` is available, it sends the scored stocks, detected preferences, and any Alpha Vantage MCP enrichment to Groq through LangChain. If the key is missing or the LLM call fails, the app builds a simple local fallback report.
 
 ### Streamlit UI
 
@@ -190,5 +239,6 @@ The `recommendations` table stores the run date, user request, ticker, company m
 - Analyze all S&P 500 tickers instead of only the first 80.
 - Add sector-specific scoring rules.
 - Add dividend and volatility metrics.
+- Use the Alpha Vantage MCP server as a replacement or fallback for `yfinance`.
 - Add a run-history page from SQLite.
 - Add tests for scoring and preference parsing.

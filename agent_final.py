@@ -1,9 +1,13 @@
+import asyncio
+import json
 import os
 import sqlite3
 import logging
+import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from functools import lru_cache
+from pathlib import Path
 from typing import TypedDict, List, Dict, Any, Optional
 
 import pandas as pd
@@ -48,6 +52,7 @@ class StockAgentState(TypedDict):
     universe: List[str]
     market_data: Dict[str, Any]
     scored_stocks: Dict[str, Any]
+    mcp_enrichment: Dict[str, Any]
     final_report: str
 
 
@@ -641,6 +646,188 @@ def scoring_agent(state: StockAgentState):
     return {"scored_stocks": top_stocks}
 
 
+def run_async(coro):
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        return executor.submit(lambda: asyncio.run(coro)).result()
+
+
+def parse_mcp_tool_result(result) -> Dict[str, Any]:
+    structured = (
+        getattr(result, "structuredContent", None)
+        or getattr(result, "structured_content", None)
+    )
+    if structured:
+        return structured
+
+    content = getattr(result, "content", [])
+    for item in content:
+        text = getattr(item, "text", None)
+        if not text:
+            continue
+
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError:
+            return {"text": text}
+
+    return {}
+
+
+async def call_alpha_vantage_mcp(scored_stocks: Dict[str, Any]) -> Dict[str, Any]:
+    try:
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+    except ImportError:
+        logger.warning("MCP package is not installed. Run: pip install -r requirements.txt")
+        return {}
+
+    if not os.getenv("ALPHA_VANTAGE_API_KEY"):
+        logger.info("ALPHA_VANTAGE_API_KEY is not set. Skipping Alpha Vantage MCP enrichment.")
+        return {}
+
+    top_n = int(os.getenv("ALPHA_VANTAGE_MCP_TOP_N", "3"))
+    top_n = max(1, min(top_n, 10))
+    tickers = list(scored_stocks.keys())[:top_n]
+
+    server_path = Path(__file__).with_name("alpha_vantage_mcp.py")
+    server_params = StdioServerParameters(
+        command=sys.executable,
+        args=[str(server_path)],
+        env=dict(os.environ),
+    )
+
+    enrichment = {}
+
+    async with stdio_client(server_params) as (read, write):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+
+            for ticker in tickers:
+                ticker_enrichment = {}
+
+                try:
+                    overview = await session.call_tool(
+                        "company_overview",
+                        {"symbol": ticker},
+                    )
+                    ticker_enrichment["company_overview"] = parse_mcp_tool_result(overview)
+                except Exception:
+                    logger.exception("Alpha Vantage MCP company_overview failed for %s", ticker)
+
+                try:
+                    news = await session.call_tool(
+                        "news_sentiment",
+                        {"symbol": ticker, "limit": 5},
+                    )
+                    ticker_enrichment["news_sentiment"] = parse_mcp_tool_result(news)
+                except Exception:
+                    logger.exception("Alpha Vantage MCP news_sentiment failed for %s", ticker)
+
+                if ticker_enrichment:
+                    enrichment[ticker] = ticker_enrichment
+
+    return enrichment
+
+
+def summarize_alpha_vantage_enrichment(enrichment: Dict[str, Any]) -> Dict[str, Any]:
+    overview = enrichment.get("company_overview", {})
+    news = enrichment.get("news_sentiment", {})
+    feed = news.get("feed", []) if isinstance(news, dict) else []
+
+    return {
+        "market_cap": overview.get("MarketCapitalization"),
+        "ebitda": overview.get("EBITDA"),
+        "pe_ratio": overview.get("PERatio"),
+        "peg_ratio": overview.get("PEGRatio"),
+        "dividend_yield": overview.get("DividendYield"),
+        "profit_margin": overview.get("ProfitMargin"),
+        "return_on_equity": overview.get("ReturnOnEquityTTM"),
+        "analyst_target_price": overview.get("AnalystTargetPrice"),
+        "latest_news_titles": [
+            item.get("title")
+            for item in feed[:3]
+            if isinstance(item, dict) and item.get("title")
+        ],
+    }
+
+
+def build_llm_stock_context(scored_stocks: Dict[str, Any]) -> List[Dict[str, Any]]:
+    compact_stocks = []
+
+    for ticker, stock in scored_stocks.items():
+        alpha_vantage = stock.get("alpha_vantage") or {}
+        compact_stocks.append({
+            "ticker": ticker,
+            "name": stock.get("name"),
+            "sector": stock.get("sector"),
+            "industry": stock.get("industry"),
+            "current_price": stock.get("current_price"),
+            "rating": stock.get("rating"),
+            "final_score": stock.get("final_score"),
+            "fundamental_score": stock.get("fundamental_score"),
+            "technical_score": stock.get("technical_score"),
+            "news_score": stock.get("news_score"),
+            "pe_ratio": stock.get("pe_ratio"),
+            "profit_margin": stock.get("profit_margin"),
+            "return_on_equity": stock.get("return_on_equity"),
+            "revenue_growth": stock.get("revenue_growth"),
+            "debt_to_equity": stock.get("debt_to_equity"),
+            "headlines": stock.get("headlines", [])[:3],
+            "alpha_vantage": alpha_vantage,
+        })
+
+    return compact_stocks
+
+
+def build_llm_mcp_context(mcp_enrichment: Dict[str, Any]) -> Dict[str, Any]:
+    compact = {}
+
+    for ticker, enrichment in mcp_enrichment.items():
+        compact[ticker] = summarize_alpha_vantage_enrichment(enrichment)
+
+    return compact
+
+
+def alpha_vantage_mcp_agent(state: StockAgentState):
+    logger.info("Starting Alpha Vantage MCP enrichment")
+
+    scored_stocks = state.get("scored_stocks", {})
+    if not scored_stocks:
+        return {"mcp_enrichment": {}}
+
+    try:
+        enrichment = run_async(call_alpha_vantage_mcp(scored_stocks))
+    except Exception:
+        logger.exception("Alpha Vantage MCP enrichment failed")
+        return {"mcp_enrichment": {}}
+
+    if not enrichment:
+        logger.info("No Alpha Vantage MCP enrichment returned")
+        return {"mcp_enrichment": {}}
+
+    enriched_stocks = dict(scored_stocks)
+    for ticker, ticker_enrichment in enrichment.items():
+        if ticker not in enriched_stocks:
+            continue
+
+        enriched_stocks[ticker] = {
+            **enriched_stocks[ticker],
+            "alpha_vantage": summarize_alpha_vantage_enrichment(ticker_enrichment),
+            "alpha_vantage_raw": ticker_enrichment,
+        }
+
+    logger.info("Alpha Vantage MCP enriched %d tickers", len(enrichment))
+    return {
+        "scored_stocks": enriched_stocks,
+        "mcp_enrichment": enrichment,
+    }
+
+
 def build_fallback_report(state: StockAgentState) -> str:
     scored = list(state.get("scored_stocks", {}).values())
     preferences = state.get("preferences", {})
@@ -692,6 +879,8 @@ def build_fallback_report(state: StockAgentState) -> str:
 
 def explanation_agent(state: StockAgentState):
     preferences = state.get("preferences", {})
+    stock_context = build_llm_stock_context(state.get("scored_stocks", {}))
+    mcp_context = build_llm_mcp_context(state.get("mcp_enrichment", {}))
     prompt = f"""
 You are a stock research assistant, not a financial advisor.
 
@@ -701,8 +890,11 @@ User request:
 Detected research preferences:
 {preferences}
 
-Scored stocks:
-{state["scored_stocks"]}
+Compact scored stock context:
+{stock_context}
+
+Compact Alpha Vantage MCP enrichment:
+{mcp_context}
 
 Create a clear research report.
 
@@ -724,10 +916,11 @@ Important rules:
   Strong Watch, Watch, Neutral, High Risk, Avoid for now.
 - Explain that this is educational research, not financial advice.
 - Explain the user-request filters and scoring weights in plain English.
+- If Alpha Vantage MCP enrichment is available, use it as supporting context and mention it separately from Yahoo Finance data.
 """
 
     logger.info("Invoking LLM to generate final report")
-    logger.debug("LLM prompt length: %d", len(prompt))
+    logger.info("LLM prompt length: %d characters", len(prompt))
     if llm is None:
         logger.warning("Skipping LLM call because GROQ_API_KEY is not configured")
         return {"final_report": build_fallback_report(state)}
@@ -747,13 +940,15 @@ workflow = StateGraph(StockAgentState)
 workflow.add_node("universe_agent", universe_agent)
 workflow.add_node("market_data_agent", market_data_agent)
 workflow.add_node("scoring_agent", scoring_agent)
+workflow.add_node("alpha_vantage_mcp_agent", alpha_vantage_mcp_agent)
 workflow.add_node("explanation_agent", explanation_agent)
 
 workflow.set_entry_point("universe_agent")
 
 workflow.add_edge("universe_agent", "market_data_agent")
 workflow.add_edge("market_data_agent", "scoring_agent")
-workflow.add_edge("scoring_agent", "explanation_agent")
+workflow.add_edge("scoring_agent", "alpha_vantage_mcp_agent")
+workflow.add_edge("alpha_vantage_mcp_agent", "explanation_agent")
 workflow.add_edge("explanation_agent", END)
 
 app = workflow.compile()
@@ -772,6 +967,7 @@ def run():
         "universe": [],
         "market_data": {},
         "scored_stocks": {},
+        "mcp_enrichment": {},
         "final_report": ""
     })
 
